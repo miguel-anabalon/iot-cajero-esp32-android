@@ -9,3 +9,13 @@ Thumbs.db
 captures/ 
 .externalNativeBuild/ 
 .cxx/
+
+# Configuración local de Firebase (C4)
+**/google-services.json
+# Archivos locales de firma y credenciales
+*.jks
+*.keystore
+keystore.properties
+secrets.properties
+.env
+.env.local
