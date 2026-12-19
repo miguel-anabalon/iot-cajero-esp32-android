@@ -6,16 +6,17 @@
 // =====================================================================
 
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <time.h>
 #include <Preferences.h>
 #include <DHT.h>
 #include <ESP32Servo.h>
 
-
-
 // ===================== RED Y FIREBASE =====================
 // En Wokwi la red WiFi virtual se llama "Wokwi-GUEST" y no tiene clave.
+WiFiClientSecure clienteSeguro;
+
 const char* WIFI_SSID = "Wokwi-GUEST";
 const char* WIFI_PASS = "";
 
@@ -23,7 +24,6 @@ const String BASE_URL     = "https://appfirebaseproximidad-9a2f9-default-rtdb.fi
 const String URL_CONTROL  = BASE_URL + "/Circuito/Control.json";   // La app escribe aquí (ACTIVO / INACTIVO).
 const String URL_ACCIONES = BASE_URL + "/Acciones.json";           // El ESP32 registra eventos aquí.
 const String URL_AMBIENTE = BASE_URL + "/Ambiente.json";           // Última lectura de temperatura y humedad.
-
 
 
 // ===================== PINES =====================
@@ -34,7 +34,6 @@ const int PIN_SERVO        = 25;   // Servo que cierra la puerta
 const int PIN_DHT          = 4;    // Sensor de temperatura y humedad
 const int PIN_VENTILADOR   = 26;   // Relé del ventilador
 const int PIN_HUMIDIFICADOR= 27;   // Relé del humidificador
-
 
 
 // ===================== PARAMETROS DE CONFORT =====================
@@ -48,7 +47,6 @@ const int ANGULO_PUERTA_ABIERTA = 0;
 const int ANGULO_PUERTA_CERRADA = 90;
 
 
-
 // ===================== TIEMPOS (en milisegundos) =====================
 const unsigned long INTERVALO_CONTROL_MS    = 3000;    // Cada cuánto consulta el estado que manda la app.
 const unsigned long INTERVALO_AMBIENTE_MS   = 5000;    // Cada cuánto mide y publica temperatura y humedad.
@@ -58,12 +56,10 @@ const unsigned long GRACIA_INICIO_PIR_MS    = 5000;    // Espera tras arrancar a
 const unsigned long CONFIRMACION_PIR_MS     = 250;     // Tiempo continuo en HIGH para confirmar movimiento.
 
 
-
 // ===================== OBJETOS =====================
 DHT dht(PIN_DHT, DHT22);
 Servo puerta;
 Preferences memoria;
-
 
 
 // ===================== ESTADO DEL SISTEMA =====================
@@ -85,7 +81,6 @@ unsigned long tInicioPir = 0;
 String lineaSerial = "";
 
 
-
 // ===================== COLA DE EVENTOS (ALMACENAMIENTO TEMPORAL) =====================
 // Si no hay conexión, los eventos se guardan aquí con su fecha y hora reales
 // y se envían a Firebase cuando la conexión vuelve.
@@ -100,7 +95,6 @@ const int MAX_EVENTOS = 20;
 Evento cola[MAX_EVENTOS];
 int colaInicio = 0;
 int colaCantidad = 0;
-
 
 
 // ---------------------------------------------------------------------
@@ -118,7 +112,6 @@ void obtenerFechaHora(char* fecha, char* hora) {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  COMUNICACION HTTP CON FIREBASE
 //  Devuelve el código HTTP (200 = correcto). La respuesta queda en "respuesta".
@@ -126,8 +119,11 @@ void obtenerFechaHora(char* fecha, char* hora) {
 int solicitar(const String& url, const char* metodo, const String& cuerpo, String& respuesta) {
   HTTPClient http;
   http.setTimeout(4000);
-  http.begin(url);
-  http.addHeader("Content-Type", "application/json");
+  http.begin(clienteSeguro, url);   // reutiliza el cliente seguro global
+
+  if (strcmp(metodo, "GET") != 0) {
+    http.addHeader("Content-Type", "application/json");
+  }
 
   int codigo;
   if (strcmp(metodo, "GET") == 0) {
@@ -145,7 +141,6 @@ int solicitar(const String& url, const char* metodo, const String& cuerpo, Strin
   http.end();
   return codigo;
 }
-
 
 
 // ---------------------------------------------------------------------
@@ -169,7 +164,6 @@ void registrarEvento(const char* usuario, const char* accion) {
 
   Serial.printf("EVT|%s|%s|%s|%s\n", e.fecha, e.hora, e.usuario, e.accion);
 }
-
 
 
 void procesarCola() {
@@ -196,7 +190,6 @@ void procesarCola() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  WIFI: RECONEXION AUTOMATICA
 // ---------------------------------------------------------------------
@@ -205,6 +198,12 @@ void gestionarWiFi() {
     if (!wifiConectadoAntes) {
       Serial.println("WIFI|CONECTADO");
       wifiConectadoAntes = true;
+
+      // Escalonar los tiempos al conectar para no disparar 3 HTTPS a la vez en Wokwi
+      unsigned long ahora = millis();
+      tControl = ahora;
+      tAmbiente = ahora;
+      tEnvio = ahora;
     }
     return;
   }
@@ -223,7 +222,6 @@ void gestionarWiFi() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  SEGURIDAD: ALARMA Y PUERTA
 // ---------------------------------------------------------------------
@@ -235,7 +233,6 @@ void activarAlarma() {
 }
 
 
-
 void apagarAlarma() {
   alarmaActiva = false;
   tInicioPir = 0;
@@ -243,7 +240,6 @@ void apagarAlarma() {
   digitalWrite(PIN_LED, LOW);
   puerta.write(ANGULO_PUERTA_ABIERTA);
 }
-
 
 
 void actualizarSeguridad() {
@@ -282,7 +278,6 @@ void actualizarSeguridad() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  ESTADO DEL SISTEMA (ACTIVO / INACTIVO)
 // ---------------------------------------------------------------------
@@ -298,8 +293,6 @@ void aplicarEstado(bool activo) {
 
   Serial.printf("ESTADO|%s\n", sistemaActivo ? "ACTIVO" : "INACTIVO");
 }
-
-
 
 void sincronizarControl() {
   if (WiFi.status() != WL_CONNECTED) return;
@@ -322,18 +315,33 @@ void sincronizarControl() {
   int codigo = solicitar(URL_CONTROL, "GET", "", respuesta);
 
   if (codigo == 200) {
-    // La comilla inicial evita confundir "ACTIVO" con "INACTIVO".
+    bool nuevoActivo = sistemaActivo;
+
     if (respuesta.indexOf("\"INACTIVO\"") >= 0) {
-      aplicarEstado(false);
+      nuevoActivo = false;
     } else if (respuesta.indexOf("\"ACTIVO\"") >= 0) {
-      aplicarEstado(true);
+      nuevoActivo = true;
+    }
+
+    String usuario = "App";
+    int idxUsu = respuesta.indexOf("\"usuario\":\"");
+    if (idxUsu >= 0) {
+      int inicio = idxUsu + 11;
+      int fin = respuesta.indexOf("\"", inicio);
+      if (fin > inicio) {
+        usuario = respuesta.substring(inicio, fin);
+      }
+    }
+
+    if (nuevoActivo != sistemaActivo) {
+      aplicarEstado(nuevoActivo);
+      registrarEvento(usuario.c_str(),
+                      nuevoActivo ? "Sistema Activado" : "Sistema Desactivado");
     }
   } else {
     Serial.printf("ERROR|Lectura de estado (codigo %d). Se mantiene el ultimo estado conocido.\n", codigo);
   }
 }
-
-
 
 // ---------------------------------------------------------------------
 //  CONFORT: TEMPERATURA Y HUMEDAD
@@ -345,13 +353,11 @@ void ajustarVentilador(bool encender) {
 }
 
 
-
 void ajustarHumidificador(bool encender) {
   humidificadorEncendido = encender;
   digitalWrite(PIN_HUMIDIFICADOR, encender ? HIGH : LOW);
   registrarEvento("Sistema", encender ? "Humidificador Encendido" : "Humidificador Apagado");
 }
-
 
 
 void actualizarAmbiente() {
@@ -407,7 +413,6 @@ void actualizarAmbiente() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  COMANDOS POR SERIAL (RECIBIR Y ENVIAR INSTRUCCIONES)
 //  Se escriben en el monitor serial:  ACTIVAR | DESACTIVAR | ESTADO | AYUDA
@@ -446,7 +451,6 @@ void ejecutarComando(String comando) {
 }
 
 
-
 void procesarSerial() {
   while (Serial.available()) {
     char c = Serial.read();
@@ -462,12 +466,12 @@ void procesarSerial() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  SETUP
 // ---------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  clienteSeguro.setInsecure();   // Wokwi/demo: evita validación de certificado
 
   pinMode(PIN_PIR, INPUT);
   pinMode(PIN_BUZZER, OUTPUT);
@@ -500,28 +504,45 @@ void setup() {
 }
 
 
-
 // ---------------------------------------------------------------------
 //  LOOP (sin delay largos: así el sensor de movimiento siempre se atiende)
 // ---------------------------------------------------------------------
 void loop() {
-  unsigned long ahora = millis();
-
   procesarSerial();
   actualizarSeguridad();
   gestionarWiFi();
 
-  if (ahora - tControl >= INTERVALO_CONTROL_MS) {
-    tControl = ahora;
-    sincronizarControl();
+  static uint8_t turnoRed = 0;
+  unsigned long ahora = millis();
+
+  for (uint8_t i = 0; i < 3; i++) {
+    uint8_t turno = (turnoRed + i) % 3;
+
+    if (turno == 0 &&
+        ahora - tControl >= INTERVALO_CONTROL_MS) {
+      tControl = ahora;
+      turnoRed = 1;
+      sincronizarControl();
+      break;
+    }
+
+    if (turno == 1 &&
+        ahora - tAmbiente >= INTERVALO_AMBIENTE_MS) {
+      tAmbiente = ahora;
+      turnoRed = 2;
+      actualizarAmbiente();
+      break;
+    }
+
+    if (turno == 2 &&
+        colaCantidad > 0 &&
+        WiFi.status() == WL_CONNECTED &&
+        ahora - tEnvio >= INTERVALO_ENVIO_MS) {
+      turnoRed = 0;
+      procesarCola();
+      break;
+    }
   }
 
-  if (ahora - tAmbiente >= INTERVALO_AMBIENTE_MS) {
-    tAmbiente = ahora;
-    actualizarAmbiente();
-  }
-
-  procesarCola();
-
-  delay(20);   // Pausa corta para no mantener el procesador al 100 %.
+  delay(50);
 }
